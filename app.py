@@ -3,9 +3,11 @@ import sqlite3
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="MRP Demand Planner Workbench", layout="wide")
+st.set_page_config(page_title="MRP Demand Planner Workbench (3NF)", layout="wide")
 
+# --- Database Connection (Read-Only SQLite Snapshot) ---
 SQLITE_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aol_db_final.db")
+
 
 def get_connection():
     if not os.path.exists(SQLITE_DB_PATH):
@@ -22,12 +24,13 @@ def get_connection():
         st.error(f"Cannot connect to SQLite (`{SQLITE_DB_PATH}`): {e}")
         st.stop()
 
+
 def fetch_df(query: str, params=None) -> pd.DataFrame:
     conn = get_connection()
     try:
         df = pd.read_sql_query(query, conn, params=params or ())
-        for col in ["Demand Week", "Version Week"]:
-            if col in df.columns and not df.empty:
+        for col in df.columns:
+            if "date" in col and not df.empty:
                 df[col] = pd.to_datetime(df[col]).dt.date
         return df
     except (sqlite3.Error, pd.errors.DatabaseError) as e:
@@ -36,558 +39,634 @@ def fetch_df(query: str, params=None) -> pd.DataFrame:
     finally:
         conn.close()
 
-JOINED_SQL = """
-    SELECT
-        cp.scheduler_name AS "Scheduler Desk",
-        f.comp_item_id AS "Component ID",
-        c.commodity AS "Commodity",
-        c.cfg AS "Specification",
-        COALESCE(tags.spec_tags, '') AS "Spec Tags",
-        p.product_name AS "Product Name",
-        f.product_id AS "Product ID",
-        cp.supply_chain_type AS "Strategy",
-        f.channel_id AS "Channel",
-        cc.ccn AS "CCN",
-        cm.lead_time AS "Lead Time (Days)",
-        f.dmnd_week_strt_date AS "Demand Week",
-        f.vrsn_week_strt_date AS "Version Week",
-        f.mrp_fcst_qty AS "Forecast Qty"
-    FROM forecast f
-    JOIN component c ON f.comp_item_id = c.comp_item_id
-    JOIN commodity cm ON c.commodity = cm.commodity
-    JOIN product p ON f.product_id = p.product_id
-    JOIN version v ON f.vrsn_week_strt_date = v.vrsn_week_strt_date
-    JOIN component_channel cc
-        ON f.comp_item_id = cc.comp_item_id AND f.channel_id = cc.channel_id
-    JOIN component_product cp
-        ON f.comp_item_id = cp.comp_item_id AND f.product_id = cp.product_id
-    LEFT JOIN (
-        SELECT comp_item_id, GROUP_CONCAT(itm_desc, ', ') AS spec_tags
-        FROM (
-            SELECT comp_item_id, itm_desc
-            FROM component_description
-            ORDER BY itm_desc
-        )
-        GROUP BY comp_item_id
-    ) tags ON f.comp_item_id = tags.comp_item_id
-    ORDER BY f.comp_item_id ASC, f.product_id ASC
-"""
 
 def init_session_state(force_reload: bool = False):
-    if force_reload or "forecast_df" not in st.session_state:
-        st.session_state["forecast_df"] = fetch_df(JOINED_SQL)
-        st.session_state["comps_df"] = fetch_df(
-            """
-            SELECT c.comp_item_id, c.commodity, cm.lead_time, c.cfg
-            FROM component c JOIN commodity cm ON c.commodity = cm.commodity
-            ORDER BY c.comp_item_id
-            """
-        )
-        st.session_state["prods_df"] = fetch_df("SELECT product_id, product_name FROM product ORDER BY product_id")
-        st.session_state["comms_df"] = fetch_df("SELECT commodity, lead_time FROM commodity ORDER BY commodity")
+    if force_reload or "tables" not in st.session_state:
+        st.session_state["tables"] = {
+            "forecast": fetch_df(
+                """
+                SELECT comp_item_id, channel_id, product_id,
+                       dmnd_week_strt_date, mrp_fcst_qty, vrsn_week_strt_date
+                FROM forecast
+                ORDER BY comp_item_id, product_id, channel_id
+                """
+            ),
+            "component": fetch_df(
+                "SELECT comp_item_id, commodity, cfg FROM component ORDER BY comp_item_id"
+            ),
+            "commodity": fetch_df(
+                "SELECT commodity, lead_time FROM commodity ORDER BY commodity"
+            ),
+            "product": fetch_df(
+                "SELECT product_id, product_name FROM product ORDER BY product_id"
+            ),
+            "version": fetch_df(
+                "SELECT vrsn_week_strt_date FROM version ORDER BY vrsn_week_strt_date"
+            ),
+            "component_channel": fetch_df(
+                "SELECT comp_item_id, channel_id, ccn FROM component_channel ORDER BY comp_item_id, channel_id"
+            ),
+            "component_product": fetch_df(
+                """
+                SELECT comp_item_id, product_id, scheduler_name, supply_chain_type
+                FROM component_product
+                ORDER BY comp_item_id, product_id
+                """
+            ),
+            "component_description": fetch_df(
+                "SELECT comp_item_id, itm_desc FROM component_description ORDER BY comp_item_id, itm_desc"
+            ),
+        }
         st.session_state["session_edits"] = 0
 
+
 init_session_state()
+T = st.session_state["tables"]
 
-df = st.session_state["forecast_df"]
-existing_comps = st.session_state["comps_df"]
-existing_prods = st.session_state["prods_df"]
-existing_comms = st.session_state["comms_df"]
-
-header_left, header_right = st.columns([3, 2])
-with header_left:
-    st.title("MRP Demand Planner")
-    st.caption(
-        "Final Project Database Technology - "
-        "LH01 Group 3."
+# --- Sidebar Navigation & Sandbox Controls ---
+with st.sidebar:
+    st.title("MRP 3NF Workbench")
+    st.caption("Read-only SQLite snapshot + in-browser session sandbox.")
+    page = st.radio(
+        "Workspace View",
+        [
+            "📊 Forecast Schedule (Master-Detail)",
+            "🗂️ 3NF Master & Junction Tables",
+        ],
     )
-
-with header_right:
-    desks = ["All Scheduler Desks"] + (sorted(df["Scheduler Desk"].unique().tolist()) if not df.empty else [])
-    active_desk = st.selectbox(
-        "Active Scheduler Desk",
-        desks,
-        help="Scope the entire workbench to a specific product planning desk.",
-    )
+    st.divider()
+    st.metric("Sandbox Edits Active", st.session_state["session_edits"])
     if st.session_state["session_edits"] > 0:
-        r_col1, r_col2 = st.columns([2, 1])
-        r_col1.caption(f"🧪 Sandbox mode: **{st.session_state['session_edits']}** local change(s) active.")
-        if r_col2.button("Reset Sandbox", use_container_width=True):
+        if st.button("Reset Sandbox to DB Baseline", use_container_width=True):
             init_session_state(force_reload=True)
             st.rerun()
 
-with st.expander("ℹ️ Planner Field Guide", expanded=False):
-    st.markdown(
-        """
-- **Component ID & Specification:** Hardware part SKU and engineering configuration string.
-- **Spec Tags:** Searchable technical tokens stored in `component_description`.
-- **Commodity & Lead Time:** Procurement material group and supplier delivery window in days.
-- **Strategy:** **BTO** (*Build-to-Order*), **CTO** (*Configure-to-Order*), **BTS** (*Build-to-Stock*), **BTP** (*Build-to-Plan*).
-- **Demand Week / Version Week:** Target assembly week and forecast snapshot week recorded in the dataset.
-- **Web Sandbox Mode:** All additions, quantity overrides, and cancellations modify browser session state only.
-        """
+    st.divider()
+    with st.expander("📐 8-Table 3NF Schema Map", expanded=False):
+        st.markdown(
+            """
+- **`forecast`** *(Fact)*: `(comp_item_id, channel_id, product_id)` PK
+- **`component`**: `comp_item_id` PK → `commodity` FK, `cfg`
+- **`commodity`**: `commodity` PK → `lead_time`
+- **`product`**: `product_id` PK → `product_name`
+- **`version`**: `vrsn_week_strt_date` PK
+- **`component_channel`**: `(comp_item_id, channel_id)` PK → `ccn`
+- **`component_product`**: `(comp_item_id, product_id)` PK → `scheduler_name`, `supply_chain_type`
+- **`component_description`**: `(comp_item_id, itm_desc)` PK *(1NF atomic tags)*
+            """
+        )
+
+# ==============================================================================
+# VIEW 1: FORECAST FACT TABLE (MASTER) + 3NF ENTITY BREAKDOWN (DETAIL)
+# ==============================================================================
+if page == "📊 Forecast Schedule (Master-Detail)":
+    st.title("Forecast Fact Table & 3NF Entity Inspector")
+    st.caption(
+        "Displays only the normalized `forecast` table (`6` columns). "
+        "Select any row to resolve its Foreign Keys across parent & junction tables."
     )
 
-desk_df = df if active_desk == "All Scheduler Desks" else df[df["Scheduler Desk"] == active_desk].copy()
+    fcst_df = T["forecast"]
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Active Forecast Lines", f"{len(desk_df):,}")
-k2.metric("Total Component Units", f"{int(desk_df['Forecast Qty'].sum()):,}" if not desk_df.empty else "0")
-k3.metric("Avg Supplier Lead Time", f"{desk_df['Lead Time (Days)'].mean():.1f} days" if not desk_df.empty else "0 days")
-k4.metric("Product Names Covered", desk_df["Product Name"].nunique() if not desk_df.empty else 0)
+    # KPIs
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Forecast Fact Rows", f"{len(fcst_df):,}")
+    k2.metric("Total Forecast Qty", f"{int(fcst_df['mrp_fcst_qty'].sum()):,}" if not fcst_df.empty else "0")
+    k3.metric("Distinct Components (FK)", fcst_df["comp_item_id"].nunique() if not fcst_df.empty else 0)
+    k4.metric("Distinct Products (FK)", fcst_df["product_id"].nunique() if not fcst_df.empty else 0)
 
+    # Filters on Forecast Fact Columns
+    f1, f2, f3 = st.columns([3, 2, 2])
+    with f1:
+        search_q = st.text_input("Search Forecast Keys", placeholder="Filter by Component ID, Product ID, Channel...")
+    with f2:
+        ch_opts = ["All Channels"] + (sorted(fcst_df["channel_id"].astype(str).unique().tolist()) if not fcst_df.empty else [])
+        sel_ch = st.selectbox("Channel ID", ch_opts)
+    with f3:
+        vrsn_opts = ["All Versions"] + (sorted([str(d) for d in fcst_df["vrsn_week_strt_date"].unique()]) if not fcst_df.empty else [])
+        sel_vrsn = st.selectbox("Version Week", vrsn_opts)
 
-if not desk_df.empty:
-    chart_left, chart_right = st.columns(2)
-    with chart_left:
-        st.subheader("Units by Commodity")
-        comm_breakdown = desk_df.groupby("Commodity")["Forecast Qty"].sum().sort_values(ascending=False)
-        st.bar_chart(comm_breakdown, height=220)
-    with chart_right:
-        st.subheader("Units by Fulfillment Strategy")
-        strat_breakdown = desk_df.groupby("Strategy")["Forecast Qty"].sum().sort_values(ascending=False)
-        st.bar_chart(strat_breakdown, height=220)
+    view_fcst = fcst_df.copy()
+    if sel_ch != "All Channels":
+        view_fcst = view_fcst[view_fcst["channel_id"].astype(str) == sel_ch]
+    if sel_vrsn != "All Versions":
+        view_fcst = view_fcst[view_fcst["vrsn_week_strt_date"].astype(str) == sel_vrsn]
+    if search_q:
+        mask = view_fcst.apply(lambda r: search_q.lower() in " ".join(r.astype(str)).lower(), axis=1)
+        view_fcst = view_fcst[mask]
 
-st.divider()
-
-f1, f2, f3, f4 = st.columns([3, 2, 2, 2])
-with f1:
-    search = st.text_input("Quick Search", placeholder="SKU, Product Name, Channel...")
-with f2:
-    comm_opts = ["All Commodities"] + (sorted(desk_df["Commodity"].unique().tolist()) if not desk_df.empty else [])
-    sel_comm = st.selectbox("Commodity Group", comm_opts)
-with f3:
-    strat_opts = ["All Strategies"] + (sorted(desk_df["Strategy"].unique().tolist()) if not desk_df.empty else [])
-    sel_strat = st.selectbox("Fulfillment Strategy", strat_opts)
-with f4:
-    all_tags = sorted({
-        tag.strip()
-        for tags_str in desk_df["Spec Tags"].dropna()
-        for tag in tags_str.split(",")
-        if tag.strip()
-    }) if not desk_df.empty else []
-    sel_tags = st.multiselect("Spec Tags", all_tags, placeholder="Any tag")
-
-filtered_df = desk_df.copy()
-if sel_comm != "All Commodities":
-    filtered_df = filtered_df[filtered_df["Commodity"] == sel_comm]
-if sel_strat != "All Strategies":
-    filtered_df = filtered_df[filtered_df["Strategy"] == sel_strat]
-if sel_tags:
-    filtered_df = filtered_df[
-        filtered_df["Spec Tags"].apply(
-            lambda s: all(t in [x.strip() for x in str(s).split(",")] for t in sel_tags)
+    # Insert New Forecast Fact Line (Enforcing FK Existence)
+    with st.expander("➕ Insert New `forecast` Row (FK-Validated)", expanded=False):
+        st.caption(
+            "In 3NF, `forecast` only stores foreign keys and line-item metrics. "
+            "Parent entities must exist in `component`, `product`, `version`, `component_channel`, and `component_product` "
+            "(create missing master records in **3NF Master & Junction Tables** first)."
         )
-    ]
-if search:
-    mask = filtered_df.apply(lambda r: search.lower() in " ".join(r.astype(str)).lower(), axis=1)
-    filtered_df = filtered_df[mask]
+        with st.form("insert_forecast_fact_form", clear_on_submit=True):
+            ic1, ic2, ic3 = st.columns(3)
+            with ic1:
+                comp_choices = sorted(T["component"]["comp_item_id"].astype(str).unique().tolist())
+                new_f_comp = st.selectbox("`comp_item_id` (FK) *", comp_choices)
+                prod_choices = sorted(T["product"]["product_id"].astype(str).unique().tolist())
+                new_f_prod = st.selectbox("`product_id` (FK) *", prod_choices)
+            with ic2:
+                chan_choices = sorted(T["component_channel"]["channel_id"].astype(str).unique().tolist())
+                new_f_chan = st.selectbox("`channel_id` (FK) *", chan_choices)
+                vrsn_choices = sorted(T["version"]["vrsn_week_strt_date"].tolist())
+                new_f_vrsn = st.selectbox("`vrsn_week_strt_date` (FK) *", vrsn_choices)
+            with ic3:
+                new_f_dmnd = st.date_input("`dmnd_week_strt_date` *")
+                new_f_qty = st.number_input("`mrp_fcst_qty` *", min_value=0, value=100, step=10)
 
-with st.expander("➕ Schedule New Component Demand", expanded=False):
-    existing_channels = sorted(df["Channel"].dropna().unique().tolist()) if not df.empty else []
-    existing_ccns = sorted(df["CCN"].dropna().unique().tolist()) if not df.empty else []
-    existing_desks = sorted(df["Scheduler Desk"].dropna().unique().tolist()) if not df.empty else []
-    existing_tags = sorted({
-        tag.strip()
-        for tags_str in df["Spec Tags"].dropna()
-        for tag in tags_str.split(",")
-        if tag.strip()
-    }) if not df.empty else []
+            if st.form_submit_button("Insert Forecast Row", type="primary"):
+                if new_f_dmnd < new_f_vrsn:
+                    st.error(f"Demand Week ({new_f_dmnd}) cannot be earlier than Version Week ({new_f_vrsn}).")
+                else:
+                    # Check junction FKs & composite PK
+                    cc_exists = not T["component_channel"][
+                        (T["component_channel"]["comp_item_id"].astype(str) == str(new_f_comp))
+                        & (T["component_channel"]["channel_id"].astype(str) == str(new_f_chan))
+                    ].empty
+                    cp_exists = not T["component_product"][
+                        (T["component_product"]["comp_item_id"].astype(str) == str(new_f_comp))
+                        & (T["component_product"]["product_id"].astype(str) == str(new_f_prod))
+                    ].empty
+                    dup_pk = not fcst_df[
+                        (fcst_df["comp_item_id"].astype(str) == str(new_f_comp))
+                        & (fcst_df["channel_id"].astype(str) == str(new_f_chan))
+                        & (fcst_df["product_id"].astype(str) == str(new_f_prod))
+                    ].empty
 
-    helper_c1, helper_c2 = st.columns(2)
-    with helper_c1:
-        comp_preset = st.selectbox(
-            "Pre-fill from Existing Component (Optional)",
-            ["-- New Component --"] + [f"{r.comp_item_id} ({r.commodity})" for r in existing_comps.itertuples()],
-        )
-    with helper_c2:
-        prod_preset = st.selectbox(
-            "Pre-fill from Existing Product (Optional)",
-            ["-- New Product --"] + [f"{r.product_id} - {r.product_name}" for r in existing_prods.itertuples()],
-        )
-
-    def_comp_id, def_comm, def_lt, def_cfg = "", None, 8, ""
-    if comp_preset != "-- New Component --":
-        chosen_cid = comp_preset.split(" (")[0]
-        match_c = existing_comps[existing_comps["comp_item_id"].astype(str) == chosen_cid].iloc[0]
-        def_comp_id, def_comm, def_lt, def_cfg = str(match_c["comp_item_id"]), match_c["commodity"], int(match_c["lead_time"]), match_c["cfg"]
-
-    def_prod_id, def_prod_name = "", ""
-    if prod_preset != "-- New Product --":
-        chosen_pid = prod_preset.split(" - ")[0]
-        match_p = existing_prods[existing_prods["product_id"].astype(str) == chosen_pid].iloc[0]
-        def_prod_id, def_prod_name = str(match_p["product_id"]), match_p["product_name"]
-
-    with st.form("planner_insert_form", clear_on_submit=True):
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            comp_id = st.text_input("Component SKU *", value=def_comp_id, max_chars=5, placeholder="e.g., 07G14").strip().upper()
-
-            comm_list = existing_comms["commodity"].tolist() if not existing_comms.empty else []
-            comm_idx = comm_list.index(def_comm) if def_comm in comm_list else None
-            comm_val = st.selectbox(
-                "Commodity Group *",
-                options=comm_list,
-                index=comm_idx,
-                accept_new_options=True,
-                placeholder="Select or type commodity...",
-            )
-            commodity = comm_val.strip() if comm_val else ""
-
-            lead_time = st.number_input("Lead Time (Days) *", min_value=0, value=def_lt, step=1)
-            cfg = st.text_input("Hardware Specification *", value=def_cfg, max_chars=100, placeholder="e.g., SSD_NB_M2_2280_256GB_PCIe_NVMe").strip()
-            selected_tags = st.multiselect(
-                "Spec Tags (Optional)",
-                options=existing_tags,
-                accept_new_options=True,
-                placeholder="Pick or type tags...",
-            )
-
-        with c2:
-            prod_id = st.text_input("Product ID *", value=def_prod_id, max_chars=10, placeholder="e.g., 61590").strip().upper()
-            prod_name = st.text_input("Product Name *", value=def_prod_name, max_chars=100, placeholder="e.g., DINO2BTX").strip()
-
-            chan_val = st.selectbox(
-                "Sales Channel *",
-                options=existing_channels,
-                index=None,
-                accept_new_options=True,
-                placeholder="Select or type channel ID...",
-            )
-            channel_id = chan_val.strip().upper() if chan_val else ""
-
-            ccn_val = st.selectbox(
-                "Cost Center (CCN) *",
-                options=existing_ccns,
-                index=None,
-                accept_new_options=True,
-                placeholder="Select or type CCN...",
-            )
-            ccn = ccn_val.strip().upper() if ccn_val else ""
-
-        with c3:
-            desk_idx = existing_desks.index(active_desk) if active_desk in existing_desks else None
-            desk_val = st.selectbox(
-                "Scheduler Desk *",
-                options=existing_desks,
-                index=desk_idx,
-                accept_new_options=True,
-                placeholder="Select or type scheduler desk...",
-            )
-            scheduler = desk_val.strip() if desk_val else ""
-
-            sc_type = st.selectbox("Fulfillment Strategy *", ["BTO", "CTO", "BTS", "BTP"])
-            dmnd_date = st.date_input("Demand Week Start *")
-            vrsn_date = st.date_input("Version Week Start *")
-            qty = st.number_input("Forecast Quantity (Units) *", min_value=0, value=50, step=10)
-
-        if st.form_submit_button("Publish Demand Line", type="primary"):
-            required = [comp_id, commodity, cfg, prod_id, prod_name, channel_id, ccn, scheduler]
-            if any(val == "" for val in required):
-                st.error("Please fill in all required fields marked with *.")
-            elif len(commodity) > 20 or len(channel_id) > 20 or len(ccn) > 10 or len(scheduler) > 100:
-                st.error(
-                    "One or more fields exceed schema limits "
-                    "(Commodity <= 20, Channel <= 20, CCN <= 10, Scheduler <= 100 characters)."
-                )
-            elif dmnd_date < vrsn_date:
-                st.error("Demand Week Start cannot be earlier than Version Week Start.")
-            else:
-                valid = True
-  
-                if not existing_prods.empty:
-                    p_match = existing_prods[existing_prods["product_id"].astype(str).str.upper() == prod_id]
-                    if not p_match.empty and p_match.iloc[0]["product_name"].strip().lower() != prod_name.lower():
+                    if not cc_exists:
                         st.error(
-                            f"Product ID `{prod_id}` already exists as **{p_match.iloc[0]['product_name']}**. "
-                            "Match that Product Name or enter a new Product ID."
+                            f"Foreign Key Constraint Failed: Pair `({new_f_comp}, {new_f_chan})` does not exist "
+                            "in `component_channel`. Add it in **3NF Master & Junction Tables** first."
                         )
-                        valid = False
-                
-                if valid and not existing_comps.empty:
-                    c_match = existing_comps[existing_comps["comp_item_id"].astype(str).str.upper() == comp_id]
-                    if not c_match.empty and (
-                        c_match.iloc[0]["commodity"].strip().lower() != commodity.lower()
-                        or c_match.iloc[0]["cfg"].strip().lower() != cfg.lower()
-                    ):
+                    elif not cp_exists:
                         st.error(
-                            f"Component SKU `{comp_id}` already exists under commodity **{c_match.iloc[0]['commodity']}** "
-                            f"with specification `{c_match.iloc[0]['cfg']}`. Match those values or use a new SKU."
+                            f"Foreign Key Constraint Failed: Pair `({new_f_comp}, {new_f_prod})` does not exist "
+                            "in `component_product`. Add it in **3NF Master & Junction Tables** first."
                         )
-                        valid = False
-                
-                if valid and not existing_comms.empty:
-                    cm_match = existing_comms[existing_comms["commodity"].str.lower() == commodity.lower()]
-                    if not cm_match.empty and int(cm_match.iloc[0]["lead_time"]) != int(lead_time):
+                    elif dup_pk:
                         st.error(
-                            f"Commodity **{commodity}** already has a lead time of **{cm_match.iloc[0]['lead_time']} days** "
-                            f"(you entered {int(lead_time)} days)."
+                            f"Primary Key Violation: Forecast row `({new_f_comp}, {new_f_chan}, {new_f_prod})` already exists."
                         )
-                        valid = False
-                
-                if valid and not df.empty:
-                    cc_match = df[(df["Component ID"].astype(str).str.upper() == comp_id) & (df["Channel"].astype(str).str.upper() == channel_id)]
-                    if not cc_match.empty and cc_match.iloc[0]["CCN"].strip().upper() != ccn:
-                        st.error(
-                            f"Component `{comp_id}` on Channel `{channel_id}` is already assigned to "
-                            f"CCN **{cc_match.iloc[0]['CCN']}**."
-                        )
-                        valid = False
-                
-                if valid and not df.empty:
-                    cp_match = df[(df["Component ID"].astype(str).str.upper() == comp_id) & (df["Product ID"].astype(str).str.upper() == prod_id)]
-                    if not cp_match.empty and (
-                        cp_match.iloc[0]["Scheduler Desk"].strip().lower() != scheduler.lower()
-                        or cp_match.iloc[0]["Strategy"].strip().upper() != sc_type.upper()
-                    ):
-                        st.error(
-                            f"Pair `{comp_id}` + `{prod_id}` is already assigned to "
-                            f"**{cp_match.iloc[0]['Scheduler Desk']}** ({cp_match.iloc[0]['Strategy']})."
-                        )
-                        valid = False
-                
-                if valid and not df.empty:
-                    dup_match = df[
-                        (df["Component ID"].astype(str).str.upper() == comp_id)
-                        & (df["Channel"].astype(str).str.upper() == channel_id)
-                        & (df["Product ID"].astype(str).str.upper() == prod_id)
-                    ]
-                    if not dup_match.empty:
-                        st.error(
-                            f"A forecast line already exists for {comp_id} + {prod_name} + Channel {channel_id}. "
-                            "Select that row below to override its quantity."
-                        )
-                        valid = False
-
-                if valid:
-                    clean_tags = sorted({t.strip()[:20] for t in selected_tags if t.strip()})
-                    if not df.empty and not df[df["Component ID"].astype(str).str.upper() == comp_id].empty:
-                        prior_tags = df[df["Component ID"].astype(str).str.upper() == comp_id].iloc[0]["Spec Tags"]
-                        existing_tag_set = {t.strip() for t in str(prior_tags).split(",") if t.strip()}
-                        merged_tags = ", ".join(sorted(existing_tag_set.union(clean_tags)))
                     else:
-                        merged_tags = ", ".join(clean_tags)
+                        # Preserve original ID dtypes
+                        comp_val = T["component"][T["component"]["comp_item_id"].astype(str) == str(new_f_comp)].iloc[0]["comp_item_id"]
+                        prod_val = T["product"][T["product"]["product_id"].astype(str) == str(new_f_prod)].iloc[0]["product_id"]
+                        add_df = pd.DataFrame(
+                            [
+                                {
+                                    "comp_item_id": comp_val,
+                                    "channel_id": new_f_chan,
+                                    "product_id": prod_val,
+                                    "dmnd_week_strt_date": new_f_dmnd,
+                                    "mrp_fcst_qty": int(new_f_qty),
+                                    "vrsn_week_strt_date": new_f_vrsn,
+                                }
+                            ]
+                        )
+                        T["forecast"] = pd.concat([fcst_df, add_df], ignore_index=True)
+                        st.session_state["session_edits"] += 1
+                        st.success("Inserted new `forecast` fact row!")
+                        st.rerun()
 
-                    new_row = pd.DataFrame(
-                        [
-                            {
-                                "Scheduler Desk": scheduler,
-                                "Component ID": comp_id,
-                                "Commodity": commodity,
-                                "Specification": cfg,
-                                "Spec Tags": merged_tags,
-                                "Product Name": prod_name,
-                                "Product ID": prod_id,
-                                "Strategy": sc_type,
-                                "Channel": channel_id,
-                                "CCN": ccn,
-                                "Lead Time (Days)": int(lead_time),
-                                "Demand Week": dmnd_date,
-                                "Version Week": vrsn_date,
-                                "Forecast Qty": int(qty),
-                            }
-                        ]
-                    )
+    # Master Table: Only `forecast`
+    st.subheader(f"`forecast` Table ({len(view_fcst)} rows)")
+    st.caption("Click the checkbox on the left of any row to inspect its normalized 3NF parent/junction entities or edit the forecast line.")
 
-                    st.session_state["forecast_df"] = pd.concat([df, new_row], ignore_index=True)
+    sel = st.dataframe(
+        view_fcst,
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+    )
 
-                    if existing_prods.empty or existing_prods[existing_prods["product_id"].astype(str).str.upper() == prod_id].empty:
-                        st.session_state["prods_df"] = pd.concat(
-                            [existing_prods, pd.DataFrame([{"product_id": prod_id, "product_name": prod_name}])],
+    # Detail View: Resolved 3NF Entities + Fact Row Editor
+    if sel.selection.rows:
+        r = view_fcst.iloc[sel.selection.rows[0]]
+        orig_idx = view_fcst.index[sel.selection.rows[0]]
+        cid, pid, chid = r["comp_item_id"], r["product_id"], r["channel_id"]
+
+        st.divider()
+        st.subheader(f"🔍 3NF Foreign-Key Resolution for PK `({cid}, {chid}, {pid})`")
+
+        # Lookup related normalized records
+        comp_rec = T["component"][T["component"]["comp_item_id"].astype(str) == str(cid)]
+        comm_name = comp_rec.iloc[0]["commodity"] if not comp_rec.empty else "N/A"
+        cfg_val = comp_rec.iloc[0]["cfg"] if not comp_rec.empty else "N/A"
+
+        comm_rec = T["commodity"][T["commodity"]["commodity"] == comm_name]
+        lt_val = int(comm_rec.iloc[0]["lead_time"]) if not comm_rec.empty else "N/A"
+
+        prod_rec = T["product"][T["product"]["product_id"].astype(str) == str(pid)]
+        pname_val = prod_rec.iloc[0]["product_name"] if not prod_rec.empty else "N/A"
+
+        cc_rec = T["component_channel"][
+            (T["component_channel"]["comp_item_id"].astype(str) == str(cid))
+            & (T["component_channel"]["channel_id"].astype(str) == str(chid))
+        ]
+        ccn_val = cc_rec.iloc[0]["ccn"] if not cc_rec.empty else "N/A"
+
+        cp_rec = T["component_product"][
+            (T["component_product"]["comp_item_id"].astype(str) == str(cid))
+            & (T["component_product"]["product_id"].astype(str) == str(pid))
+        ]
+        desk_val = cp_rec.iloc[0]["scheduler_name"] if not cp_rec.empty else "N/A"
+        strat_val = cp_rec.iloc[0]["supply_chain_type"] if not cp_rec.empty else "N/A"
+
+        desc_recs = T["component_description"][T["component_description"]["comp_item_id"].astype(str) == str(cid)]
+        tags_list = desc_recs["itm_desc"].tolist() if not desc_recs.empty else []
+
+        # Display normalized entity cards
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            st.markdown("##### 📦 `component` & `commodity`")
+            st.info(
+                f"**Component ID:** `{cid}`\n\n"
+                f"**Specification (`cfg`):** `{cfg_val}`\n\n"
+                f"**Commodity (FK):** `{comm_name}`\n\n"
+                f"**Supplier Lead Time:** `{lt_val} days` *(from `commodity`)*"
+            )
+        with d2:
+            st.markdown("##### 💻 `product` & `component_product`")
+            st.info(
+                f"**Product ID:** `{pid}`\n\n"
+                f"**Product Name:** `{pname_val}` *(from `product`)*\n\n"
+                f"**Scheduler Desk:** `{desk_val}` *(from `component_product`)*\n\n"
+                f"**Strategy:** `{strat_val}` *(from `component_product`)*"
+            )
+        with d3:
+            st.markdown("##### 🚚 `component_channel` & `component_description`")
+            tags_formatted = ", ".join(f"`{t}`" for t in tags_list) if tags_list else "_None_"
+            st.info(
+                f"**Channel ID:** `{chid}`\n\n"
+                f"**Cost Center (`CCN`):** `{ccn_val}` *(from `component_channel`)*\n\n"
+                f"**Atomic Spec Tags (`component_description`):**\n{tags_formatted}"
+            )
+
+        # Edit ONLY `forecast` fact columns here (master attributes belong in View 2)
+        st.markdown("##### ✏️ Edit `forecast` Line Attributes (Fact-Level Only)")
+        st.caption("To edit `Product Name`, `Lead Time`, `CCN`, or `Strategy`, switch to **3NF Master & Junction Tables** in the sidebar.")
+        with st.form("edit_forecast_fact_form"):
+            ec1, ec2, ec3 = st.columns(3)
+            with ec1:
+                upd_qty = st.number_input("`mrp_fcst_qty` *", min_value=0, value=int(r["mrp_fcst_qty"]), step=10)
+            with ec2:
+                upd_dmnd = st.date_input("`dmnd_week_strt_date` *", value=pd.to_datetime(r["dmnd_week_strt_date"]).date())
+            with ec3:
+                vrsn_list = sorted(T["version"]["vrsn_week_strt_date"].tolist())
+                curr_v = pd.to_datetime(r["vrsn_week_strt_date"]).date()
+                v_idx = vrsn_list.index(curr_v) if curr_v in vrsn_list else 0
+                upd_vrsn = st.selectbox("`vrsn_week_strt_date` (FK) *", vrsn_list, index=v_idx)
+
+            b1, b2 = st.columns([3, 1])
+            save_f = b1.form_submit_button("Update Forecast Line", type="primary", use_container_width=True)
+            del_f = b2.form_submit_button("Delete Forecast Line", use_container_width=True)
+
+            if save_f:
+                if upd_dmnd < upd_vrsn:
+                    st.error(f"Demand Week ({upd_dmnd}) cannot be earlier than Version Week ({upd_vrsn}).")
+                elif orig_idx not in T["forecast"].index:
+                    st.warning("Row no longer exists.")
+                else:
+                    T["forecast"].at[orig_idx, "mrp_fcst_qty"] = int(upd_qty)
+                    T["forecast"].at[orig_idx, "dmnd_week_strt_date"] = upd_dmnd
+                    T["forecast"].at[orig_idx, "vrsn_week_strt_date"] = upd_vrsn
+                    st.session_state["session_edits"] += 1
+                    st.success("Updated `forecast` fact row!")
+                    st.rerun()
+
+            if del_f:
+                if orig_idx in T["forecast"].index:
+                    T["forecast"] = T["forecast"].drop(index=orig_idx).reset_index(drop=True)
+                    st.session_state["session_edits"] += 1
+                    st.success("Deleted `forecast` fact row.")
+                    st.rerun()
+
+# ==============================================================================
+# VIEW 2: INDIVIDUAL 3NF MASTER & JUNCTION TABLES EDITOR
+# ==============================================================================
+else:
+    st.title("3NF Master & Junction Tables")
+    st.caption(
+        "Inspect, insert, or edit individual normalized tables. Changes made here automatically "
+        "reflect in the **Forecast Schedule** entity inspector—demonstrating anomaly-free 3NF updates."
+    )
+
+    ENTITY_META = {
+        "commodity": {
+            "pk": ["commodity"],
+            "desc": "**Parent Table (`commodity`):** Stores procurement material groups and their supplier lead times (`commodity` → `lead_time`).",
+        },
+        "product": {
+            "pk": ["product_id"],
+            "desc": "**Parent Table (`product`):** Stores finished hardware models (`product_id` → `product_name`).",
+        },
+        "component": {
+            "pk": ["comp_item_id"],
+            "desc": "**Entity Table (`component`):** Links each SKU to its `commodity` FK and engineering configuration (`cfg`).",
+        },
+        "component_channel": {
+            "pk": ["comp_item_id", "channel_id"],
+            "desc": "**Junction Table (`component_channel`):** Maps `(comp_item_id, channel_id)` to Cost Center (`ccn`).",
+        },
+        "component_product": {
+            "pk": ["comp_item_id", "product_id"],
+            "desc": "**Junction Table (`component_product`):** Maps `(comp_item_id, product_id)` to `scheduler_name` and `supply_chain_type`.",
+        },
+        "component_description": {
+            "pk": ["comp_item_id", "itm_desc"],
+            "desc": "**1NF Atomic Attribute Table (`component_description`):** Stores multi-valued technical tags one per row.",
+        },
+        "version": {
+            "pk": ["vrsn_week_strt_date"],
+            "desc": "**Parent Table (`version`):** Valid MRP forecast snapshot week dates.",
+        },
+    }
+
+    selected_table = st.selectbox("Select Normalized Table", list(ENTITY_META.keys()))
+    meta = ENTITY_META[selected_table]
+    pk_cols = meta["pk"]
+    st.info(f"{meta['desc']}  \n**Primary Key:** `({', '.join(pk_cols)})` *(locked when editing existing rows)*")
+
+    curr_df = T[selected_table]
+
+    # --- Add New Record to Selected 3NF Table ---
+    with st.expander(f"➕ Add New Record to `{selected_table}`", expanded=False):
+        with st.form(f"add_{selected_table}_form", clear_on_submit=True):
+            if selected_table == "commodity":
+                a_comm = st.text_input("`commodity` (PK, max 20 chars) *", max_chars=20).strip()
+                a_lt = st.number_input("`lead_time` (Days) *", min_value=0, value=10, step=1)
+                if st.form_submit_button("Insert into `commodity`", type="primary"):
+                    if not a_comm:
+                        st.error("`commodity` is required.")
+                    elif a_comm.lower() in curr_df["commodity"].str.lower().values:
+                        st.error(f"Primary Key `{a_comm}` already exists in `commodity`.")
+                    else:
+                        T["commodity"] = pd.concat(
+                            [curr_df, pd.DataFrame([{"commodity": a_comm, "lead_time": int(a_lt)}])],
                             ignore_index=True,
                         )
-                    if existing_comps.empty or existing_comps[existing_comps["comp_item_id"].astype(str).str.upper() == comp_id].empty:
-                        st.session_state["comps_df"] = pd.concat(
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added `{a_comm}` to `commodity`.")
+                        st.rerun()
+
+            elif selected_table == "product":
+                a_pid = st.text_input("`product_id` (PK) *").strip().upper()
+                a_pname = st.text_input("`product_name` (max 100 chars) *", max_chars=100).strip()
+                if st.form_submit_button("Insert into `product`", type="primary"):
+                    if not a_pid or not a_pname:
+                        st.error("Both `product_id` and `product_name` are required.")
+                    elif a_pid in curr_df["product_id"].astype(str).str.upper().values:
+                        st.error(f"Primary Key `{a_pid}` already exists in `product`.")
+                    else:
+                        pid_typed = int(a_pid) if a_pid.isdigit() and pd.api.types.is_integer_dtype(curr_df["product_id"]) else a_pid
+                        T["product"] = pd.concat(
+                            [curr_df, pd.DataFrame([{"product_id": pid_typed, "product_name": a_pname}])],
+                            ignore_index=True,
+                        )
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added `{a_pid}` to `product`.")
+                        st.rerun()
+
+            elif selected_table == "component":
+                a_cid = st.text_input("`comp_item_id` (PK, max 5 chars) *", max_chars=5).strip().upper()
+                a_c_comm = st.selectbox("`commodity` (FK) *", sorted(T["commodity"]["commodity"].tolist()))
+                a_cfg = st.text_input("`cfg` (Specification, max 100 chars) *", max_chars=100).strip()
+                if st.form_submit_button("Insert into `component`", type="primary"):
+                    if not a_cid or not a_cfg:
+                        st.error("All fields are required.")
+                    elif a_cid in curr_df["comp_item_id"].astype(str).str.upper().values:
+                        st.error(f"Primary Key `{a_cid}` already exists in `component`.")
+                    else:
+                        T["component"] = pd.concat(
+                            [curr_df, pd.DataFrame([{"comp_item_id": a_cid, "commodity": a_c_comm, "cfg": a_cfg}])],
+                            ignore_index=True,
+                        )
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added `{a_cid}` to `component`.")
+                        st.rerun()
+
+            elif selected_table == "component_channel":
+                a_cc_cid = st.selectbox("`comp_item_id` (PK, FK) *", sorted(T["component"]["comp_item_id"].astype(str).tolist()))
+                a_cc_ch = st.text_input("`channel_id` (PK, max 20 chars) *", max_chars=20).strip().upper()
+                a_ccn = st.text_input("`ccn` (Cost Center, max 10 chars) *", max_chars=10).strip().upper()
+                if st.form_submit_button("Insert into `component_channel`", type="primary"):
+                    if not a_cc_ch or not a_ccn:
+                        st.error("All fields are required.")
+                    elif not curr_df[
+                        (curr_df["comp_item_id"].astype(str) == str(a_cc_cid))
+                        & (curr_df["channel_id"].astype(str).str.upper() == a_cc_ch)
+                    ].empty:
+                        st.error(f"Composite PK `({a_cc_cid}, {a_cc_ch})` already exists in `component_channel`.")
+                    else:
+                        cid_typed = T["component"][T["component"]["comp_item_id"].astype(str) == str(a_cc_cid)].iloc[0]["comp_item_id"]
+                        T["component_channel"] = pd.concat(
+                            [curr_df, pd.DataFrame([{"comp_item_id": cid_typed, "channel_id": a_cc_ch, "ccn": a_ccn}])],
+                            ignore_index=True,
+                        )
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added `({a_cc_cid}, {a_cc_ch})` to `component_channel`.")
+                        st.rerun()
+
+            elif selected_table == "component_product":
+                a_cp_cid = st.selectbox("`comp_item_id` (PK, FK) *", sorted(T["component"]["comp_item_id"].astype(str).tolist()))
+                a_cp_pid = st.selectbox("`product_id` (PK, FK) *", sorted(T["product"]["product_id"].astype(str).tolist()))
+                a_desk = st.text_input("`scheduler_name` (max 100 chars) *", max_chars=100).strip()
+                a_strat = st.selectbox("`supply_chain_type` *", ["BTO", "CTO", "BTS", "BTP"])
+                if st.form_submit_button("Insert into `component_product`", type="primary"):
+                    if not a_desk:
+                        st.error("`scheduler_name` is required.")
+                    elif not curr_df[
+                        (curr_df["comp_item_id"].astype(str) == str(a_cp_cid))
+                        & (curr_df["product_id"].astype(str) == str(a_cp_pid))
+                    ].empty:
+                        st.error(f"Composite PK `({a_cp_cid}, {a_cp_pid})` already exists in `component_product`.")
+                    else:
+                        cid_typed = T["component"][T["component"]["comp_item_id"].astype(str) == str(a_cp_cid)].iloc[0]["comp_item_id"]
+                        pid_typed = T["product"][T["product"]["product_id"].astype(str) == str(a_cp_pid)].iloc[0]["product_id"]
+                        T["component_product"] = pd.concat(
                             [
-                                existing_comps,
+                                curr_df,
                                 pd.DataFrame(
-                                    [{"comp_item_id": comp_id, "commodity": commodity, "lead_time": int(lead_time), "cfg": cfg}]
+                                    [
+                                        {
+                                            "comp_item_id": cid_typed,
+                                            "product_id": pid_typed,
+                                            "scheduler_name": a_desk,
+                                            "supply_chain_type": a_strat,
+                                        }
+                                    ]
                                 ),
                             ],
                             ignore_index=True,
                         )
-                    if existing_comms.empty or existing_comms[existing_comms["commodity"].str.lower() == commodity.lower()].empty:
-                        st.session_state["comms_df"] = pd.concat(
-                            [existing_comms, pd.DataFrame([{"commodity": commodity, "lead_time": int(lead_time)}])],
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added `({a_cp_cid}, {a_cp_pid})` to `component_product`.")
+                        st.rerun()
+
+            elif selected_table == "component_description":
+                a_cd_cid = st.selectbox("`comp_item_id` (PK, FK) *", sorted(T["component"]["comp_item_id"].astype(str).tolist()))
+                a_tag = st.text_input("`itm_desc` (Atomic Spec Tag, max 20 chars) *", max_chars=20).strip()
+                if st.form_submit_button("Insert into `component_description`", type="primary"):
+                    if not a_tag:
+                        st.error("`itm_desc` is required.")
+                    elif not curr_df[
+                        (curr_df["comp_item_id"].astype(str) == str(a_cd_cid))
+                        & (curr_df["itm_desc"].str.lower() == a_tag.lower())
+                    ].empty:
+                        st.error(f"Tag `{a_tag}` already exists for component `{a_cd_cid}`.")
+                    else:
+                        cid_typed = T["component"][T["component"]["comp_item_id"].astype(str) == str(a_cd_cid)].iloc[0]["comp_item_id"]
+                        T["component_description"] = pd.concat(
+                            [curr_df, pd.DataFrame([{"comp_item_id": cid_typed, "itm_desc": a_tag}])],
                             ignore_index=True,
                         )
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added tag `{a_tag}` to `{a_cd_cid}`.")
+                        st.rerun()
 
-                    st.session_state["session_edits"] += 1
-                    st.success(f"Scheduled {qty} units of {comp_id} for {prod_name} (in browser session only).")
-                    st.rerun()
+            elif selected_table == "version":
+                a_vdate = st.date_input("`vrsn_week_strt_date` (PK) *")
+                if st.form_submit_button("Insert into `version`", type="primary"):
+                    if a_vdate in curr_df["vrsn_week_strt_date"].values:
+                        st.error(f"Version date `{a_vdate}` already exists.")
+                    else:
+                        T["version"] = pd.concat(
+                            [curr_df, pd.DataFrame([{"vrsn_week_strt_date": a_vdate}])],
+                            ignore_index=True,
+                        )
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Added `{a_vdate}` to `version`.")
+                        st.rerun()
 
+    # --- Display Selected 3NF Table ---
+    st.subheader(f"`{selected_table}` ({len(curr_df)} rows)")
+    t_search = st.text_input(f"Filter `{selected_table}`", placeholder="Search any column...")
+    view_t = curr_df.copy()
+    if t_search:
+        mask = view_t.apply(lambda r: t_search.lower() in " ".join(r.astype(str)).lower(), axis=1)
+        view_t = view_t[mask]
 
-st.subheader(f"Component Demand Schedule ({len(filtered_df)} lines)")
-st.caption("Select any line on the left to override its forecast quantity, update its demand week, or cancel the line.")
-
-selection = st.dataframe(
-    filtered_df,
-    use_container_width=True,
-    hide_index=True,
-    on_select="rerun",
-    selection_mode="single-row",
-)
-
-selected_rows = selection.selection.rows
-if selected_rows:
-    row = filtered_df.iloc[selected_rows[0]]
-    orig_idx = filtered_df.index[selected_rows[0]]
-    st.info(
-        f"**Selected Entry (Primary Key Locked):** SKU `{row['Component ID']}` → "
-        f"Product `{row['Product ID']}` | Channel `{row['Channel']}`"
+    t_sel = st.dataframe(
+        view_t,
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
     )
 
-    with st.form("demand_override_form"):
-        e1, e2, e3 = st.columns(3)
+    # --- Edit / Delete Selected Record in 3NF Table ---
+    if t_sel.selection.rows:
+        erow = view_t.iloc[t_sel.selection.rows[0]]
+        eidx = view_t.index[t_sel.selection.rows[0]]
+        pk_display = ", ".join(f"{k}={erow[k]}" for k in pk_cols)
+        st.info(f"**Editing `{selected_table}` Record (PK Locked):** `{pk_display}`")
 
-        with e1:
-            new_qty = st.number_input("Forecast Qty *", min_value=0, value=int(row["Forecast Qty"]), step=10)
-            current_dmnd = pd.to_datetime(row["Demand Week"]).date()
-            current_vrsn = pd.to_datetime(row["Version Week"]).date()
-            new_dmnd = st.date_input("Demand Week *", value=current_dmnd)
-            new_vrsn = st.date_input("Version Week *", value=current_vrsn)
-
-        with e2:
-            new_prod_name = st.text_input("Product Name *", value=str(row["Product Name"]), max_chars=100).strip()
-
-            comm_opts_edit = sorted(existing_comms["commodity"].dropna().unique().tolist()) if not existing_comms.empty else []
-            comm_idx_edit = comm_opts_edit.index(row["Commodity"]) if row["Commodity"] in comm_opts_edit else None
-            comm_edit_val = st.selectbox(
-                "Commodity Group *",
-                options=comm_opts_edit,
-                index=comm_idx_edit,
-                accept_new_options=True,
-                placeholder="Select or type commodity...",
-            )
-            new_comm = comm_edit_val.strip() if comm_edit_val else ""
-
-            new_spec = st.text_input("Specification *", value=str(row["Specification"]), max_chars=100).strip()
-            new_lt = st.number_input("Lead Time (Days) *", min_value=0, value=int(row["Lead Time (Days)"]), step=1)
-
-        with e3:
-            desk_opts_edit = sorted(df["Scheduler Desk"].dropna().unique().tolist())
-            desk_idx_edit = desk_opts_edit.index(row["Scheduler Desk"]) if row["Scheduler Desk"] in desk_opts_edit else None
-            desk_edit_val = st.selectbox(
-                "Scheduler Desk *",
-                options=desk_opts_edit,
-                index=desk_idx_edit,
-                accept_new_options=True,
-            )
-            new_desk = desk_edit_val.strip() if desk_edit_val else ""
-
-            strat_list = ["BTO", "CTO", "BTS", "BTP"]
-            strat_idx = strat_list.index(row["Strategy"]) if row["Strategy"] in strat_list else 0
-            new_strat = st.selectbox("Fulfillment Strategy *", strat_list, index=strat_idx)
-
-            ccn_opts_edit = sorted(df["CCN"].dropna().unique().tolist())
-            ccn_idx_edit = ccn_opts_edit.index(row["CCN"]) if row["CCN"] in ccn_opts_edit else None
-            ccn_edit_val = st.selectbox(
-                "Cost Center (CCN) *",
-                options=ccn_opts_edit,
-                index=ccn_idx_edit,
-                accept_new_options=True,
-            )
-            new_ccn = ccn_edit_val.strip().upper() if ccn_edit_val else ""
-
-        existing_row_tags = [t.strip() for t in str(row["Spec Tags"]).split(",") if t.strip()]
-        all_known_tags = sorted(
-            {
-                tag.strip()
-                for tags_str in df["Spec Tags"].dropna()
-                for tag in tags_str.split(",")
-                if tag.strip()
-            }.union(existing_row_tags)
-        )
-        new_tags_list = st.multiselect(
-            "Spec Tags (Component-wide)",
-            options=all_known_tags,
-            default=existing_row_tags,
-            accept_new_options=True,
-        )
-
-        btn_c1, btn_c2 = st.columns([3, 1])
-        save_clicked = btn_c1.form_submit_button("Apply Changes", type="primary", use_container_width=True)
-        delete_clicked = btn_c2.form_submit_button("Cancel Demand Line", use_container_width=True)
-
-        if save_clicked:
-            if any(v == "" for v in [new_prod_name, new_comm, new_spec, new_desk, new_ccn]):
-                st.error("Please fill in all required fields marked with *.")
-            elif len(new_comm) > 20 or len(new_ccn) > 10 or len(new_desk) > 100:
-                st.error(
-                    "One or more fields exceed schema limits "
-                    "(Commodity <= 20, CCN <= 10, Scheduler Desk <= 100 characters)."
-                )
-            elif new_dmnd < new_vrsn:
-                st.error(f"Demand Week ({new_dmnd}) cannot be earlier than Version Week ({new_vrsn}).")
-            elif orig_idx not in st.session_state["forecast_df"].index:
-                st.warning("Selected row no longer exists in session—refreshing view.")
-            else:
-                fdf = st.session_state["forecast_df"]
-                comp_key = row["Component ID"]
-                prod_key = row["Product ID"]
-                chan_key = row["Channel"]
-
-                
-                fdf.at[orig_idx, "Forecast Qty"] = int(new_qty)
-                fdf.at[orig_idx, "Demand Week"] = new_dmnd
-                fdf.at[orig_idx, "Version Week"] = new_vrsn
-
-                
-                fdf.loc[fdf["Product ID"] == prod_key, "Product Name"] = new_prod_name
-                fdf.loc[fdf["Component ID"] == comp_key, ["Commodity", "Specification"]] = [new_comm, new_spec]
-
-                comms_df = st.session_state["comms_df"]
-                existing_comm_row = comms_df[comms_df["commodity"] == new_comm]
-
-                if new_comm != row["Commodity"] and not existing_comm_row.empty:
-                    effective_lt = int(existing_comm_row.iloc[0]["lead_time"])
+        if selected_table in ["version", "component_description"]:
+            st.caption("All columns in this table are part of its Primary Key. Use Delete below if you need to remove it.")
+            if st.button(f"Delete Record from `{selected_table}`", type="primary"):
+                # Prevent deleting a version date referenced by forecast
+                if selected_table == "version" and erow["vrsn_week_strt_date"] in T["forecast"]["vrsn_week_strt_date"].values:
+                    st.error("Cannot delete: this `vrsn_week_strt_date` is still referenced by rows in `forecast` (FK constraint).")
                 else:
-                    effective_lt = int(new_lt)
-                    if existing_comm_row.empty:
-                        st.session_state["comms_df"] = pd.concat(
-                            [comms_df, pd.DataFrame([{"commodity": new_comm, "lead_time": effective_lt}])],
-                            ignore_index=True,
-                        )
-                    else:
-                        st.session_state["comms_df"].loc[
-                            comms_df["commodity"] == new_comm, "lead_time"
-                        ] = effective_lt
+                    T[selected_table] = curr_df.drop(index=eidx).reset_index(drop=True)
+                    st.session_state["session_edits"] += 1
+                    st.success("Record deleted.")
+                    st.rerun()
+        else:
+            with st.form(f"edit_{selected_table}_form"):
+                if selected_table == "commodity":
+                    e_lt = st.number_input("`lead_time` (Days) *", min_value=0, value=int(erow["lead_time"]), step=1)
+                elif selected_table == "product":
+                    e_pname = st.text_input("`product_name` *", value=str(erow["product_name"]), max_chars=100).strip()
+                elif selected_table == "component":
+                    comm_list = sorted(T["commodity"]["commodity"].tolist())
+                    c_idx = comm_list.index(erow["commodity"]) if erow["commodity"] in comm_list else 0
+                    e_comm = st.selectbox("`commodity` (FK) *", comm_list, index=c_idx)
+                    e_cfg = st.text_input("`cfg` (Specification) *", value=str(erow["cfg"]), max_chars=100).strip()
+                elif selected_table == "component_channel":
+                    e_ccn = st.text_input("`ccn` (Cost Center) *", value=str(erow["ccn"]), max_chars=10).strip().upper()
+                elif selected_table == "component_product":
+                    e_desk = st.text_input("`scheduler_name` *", value=str(erow["scheduler_name"]), max_chars=100).strip()
+                    s_opts = ["BTO", "CTO", "BTS", "BTP"]
+                    s_idx = s_opts.index(erow["supply_chain_type"]) if erow["supply_chain_type"] in s_opts else 0
+                    e_strat = st.selectbox("`supply_chain_type` *", s_opts, index=s_idx)
 
-                fdf.loc[fdf["Commodity"] == new_comm, "Lead Time (Days)"] = effective_lt
+                eb1, eb2 = st.columns([3, 1])
+                save_t = eb1.form_submit_button("Save Entity Changes", type="primary", use_container_width=True)
+                del_t = eb2.form_submit_button("Delete Record", use_container_width=True)
 
-                clean_tags_str = ", ".join(sorted({t.strip()[:20] for t in new_tags_list if t.strip()}))
-                fdf.loc[fdf["Component ID"] == comp_key, "Spec Tags"] = clean_tags_str
+                if save_t:
+                    if selected_table == "commodity":
+                        T["commodity"].at[eidx, "lead_time"] = int(e_lt)
+                    elif selected_table == "product":
+                        if not e_pname:
+                            st.error("`product_name` cannot be empty.")
+                            st.stop()
+                        T["product"].at[eidx, "product_name"] = e_pname
+                    elif selected_table == "component":
+                        if not e_cfg:
+                            st.error("`cfg` cannot be empty.")
+                            st.stop()
+                        T["component"].at[eidx, "commodity"] = e_comm
+                        T["component"].at[eidx, "cfg"] = e_cfg
+                    elif selected_table == "component_channel":
+                        if not e_ccn:
+                            st.error("`ccn` cannot be empty.")
+                            st.stop()
+                        T["component_channel"].at[eidx, "ccn"] = e_ccn
+                    elif selected_table == "component_product":
+                        if not e_desk:
+                            st.error("`scheduler_name` cannot be empty.")
+                            st.stop()
+                        T["component_product"].at[eidx, "scheduler_name"] = e_desk
+                        T["component_product"].at[eidx, "supply_chain_type"] = e_strat
 
-                fdf.loc[
-                    (fdf["Component ID"] == comp_key) & (fdf["Channel"] == chan_key),
-                    "CCN",
-                ] = new_ccn
+                    st.session_state["session_edits"] += 1
+                    st.success(
+                        f"Updated `{selected_table}`! Switch to **Forecast Schedule** to see this change "
+                        "reflected automatically across all referencing rows."
+                    )
+                    st.rerun()
 
-                fdf.loc[
-                    (fdf["Component ID"] == comp_key) & (fdf["Product ID"] == prod_key),
-                    ["Scheduler Desk", "Strategy"],
-                ] = [new_desk, new_strat]
+                if del_t:
+                    # Referential Integrity Check before allowing delete
+                    blocked = False
+                    if selected_table == "commodity" and erow["commodity"] in T["component"]["commodity"].values:
+                        st.error("FK Constraint: Cannot delete a `commodity` still used by rows in `component`.")
+                        blocked = True
+                    elif selected_table == "product" and (
+                        erow["product_id"] in T["forecast"]["product_id"].values
+                        or erow["product_id"] in T["component_product"]["product_id"].values
+                    ):
+                        st.error("FK Constraint: Cannot delete a `product` still referenced in `forecast` or `component_product`.")
+                        blocked = True
+                    elif selected_table == "component" and (
+                        erow["comp_item_id"] in T["forecast"]["comp_item_id"].values
+                        or erow["comp_item_id"] in T["component_channel"]["comp_item_id"].values
+                        or erow["comp_item_id"] in T["component_product"]["comp_item_id"].values
+                    ):
+                        st.error("FK Constraint: Cannot delete a `component` still referenced by child tables.")
+                        blocked = True
+                    elif selected_table == "component_channel" and not T["forecast"][
+                        (T["forecast"]["comp_item_id"] == erow["comp_item_id"])
+                        & (T["forecast"]["channel_id"] == erow["channel_id"])
+                    ].empty:
+                        st.error("FK Constraint: Cannot delete a `component_channel` pair still referenced by `forecast`.")
+                        blocked = True
+                    elif selected_table == "component_product" and not T["forecast"][
+                        (T["forecast"]["comp_item_id"] == erow["comp_item_id"])
+                        & (T["forecast"]["product_id"] == erow["product_id"])
+                    ].empty:
+                        st.error("FK Constraint: Cannot delete a `component_product` pair still referenced by `forecast`.")
+                        blocked = True
 
-                
-                st.session_state["prods_df"].loc[
-                    st.session_state["prods_df"]["product_id"] == prod_key, "product_name"
-                ] = new_prod_name
-                st.session_state["comps_df"].loc[
-                    st.session_state["comps_df"]["comp_item_id"] == comp_key,
-                    ["commodity", "cfg", "lead_time"],
-                ] = [new_comm, new_spec, effective_lt]
-
-                st.session_state["session_edits"] += 1
-                st.success("Entry updated (with 3NF shared fields synced across matching keys)!")
-                st.rerun()
-
-        if delete_clicked:
-            if orig_idx not in st.session_state["forecast_df"].index:
-                st.warning("Selected row was already removed.")
-            else:
-                st.session_state["forecast_df"] = (
-                    st.session_state["forecast_df"].drop(index=orig_idx).reset_index(drop=True)
-                )
-                st.session_state["session_edits"] += 1
-                st.success("Demand line cancelled in browser session.")
-                st.rerun()
+                    if not blocked:
+                        T[selected_table] = curr_df.drop(index=eidx).reset_index(drop=True)
+                        st.session_state["session_edits"] += 1
+                        st.success(f"Deleted record from `{selected_table}`.")
+                        st.rerun()
